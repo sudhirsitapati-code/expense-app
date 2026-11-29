@@ -110,6 +110,23 @@ table.log { width:100%; border-collapse:collapse; min-width:880px; }
 </div>
 
 <div class="tab-panel" id="tab-exp" style="display:none;">
+  <div class="toolbar"><div class="ttl">Reimbursements · has the money come back?</div>
+    <a href="/hamir-advisors/claim/meesho" target="_blank" style="font-size:12px;">Meesho claim with bills (print)</a></div>
+  <div class="kpi-row" id="rmb-kpis" style="grid-template-columns:repeat(3,1fr);"></div>
+  <div class="log-wrap" style="margin-bottom:14px;"><table class="log" style="min-width:980px;">
+    <thead><tr><th>Client</th><th style="width:84px">Date</th><th>What</th><th class="r">Amount (Rs)</th><th>Paid from</th><th>Bank line</th><th>Bill</th><th>Status</th></tr></thead>
+    <tbody id="rmb-rows"></tbody></table></div>
+  <details class="rates" style="margin-bottom:14px;"><summary>Add a bill (before the bank statement is loaded, or for Meesho)</summary>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;font-size:12px;align-items:center;">
+      <select id="bl-client"><option>EQT</option><option>Advent</option><option>Meesho</option></select>
+      <input type="date" id="bl-date">
+      <input id="bl-paid" placeholder="Vendor" style="width:160px">
+      <input id="bl-comment" placeholder="Purpose" style="width:200px">
+      <input id="bl-amount" type="number" step="0.01" placeholder="Amount Rs" style="width:110px">
+      <select id="bl-type"><option>Travel</option><option>Taxi</option><option>Hotel</option><option>Meals</option><option>Other</option></select>
+      <input type="file" id="bl-files" accept="image/*,application/pdf" multiple>
+      <button class="btn pri" onclick="addBill()">Add bill</button>
+    </div></details>
   <div class="toolbar">
     <div class="ttl">Hamir expenses · debit to a client</div>
     <div><select id="exp-month" onchange="loadExpenses(this.value)" style="border:1px solid #e2e8f0;border-radius:4px;padding:3px 6px;font-size:12px;"></select></div>
@@ -347,7 +364,50 @@ function showTab(name, el) {
 
 // ── expenses debited to a client ────────────────────────────────────────────
 let _exp = null;
+async function loadReimb() {
+  const r = await fetch('/api/hamir/reimbursements'); if (!r.ok) return;
+  const d = await r.json(); window._rmb = d;
+  document.getElementById('rmb-kpis').innerHTML = ['EQT', 'Advent', 'Meesho'].map(c => {
+    const x = d.totals[c];
+    return `<div class="kpi"><div class="kpi-label">${c} · still to come back</div><div class="kpi-val ${x && x.outstanding ? 'amber' : ''}">${x ? inr(x.outstanding) : '—'}</div>
+      <div style="font-size:11px;color:#94a3b8;">${x ? 'received ' + inr(x.received) + (x.missing_receipts ? ` · <span style="color:#dc2626">${x.missing_receipts} without a bill</span>` : '') : 'nothing recorded'}</div></div>`;
+  }).join('');
+  document.getElementById('rmb-rows').innerHTML = d.items.length ? d.items.map(x => `<tr>
+    <td>${x.client}</td><td class="nowrap">${dmy(x.date)}</td><td>${esc(x.what)}</td><td class="r">${inr(x.amount)}</td><td>${x.paid_from}</td>
+    <td style="font-size:11.5px;">${x.bank_date ? dmy(ledgerToISO(x.bank_date)) : '<span style="color:#d97706">not yet in statement</span>'}</td>
+    <td style="font-size:11.5px;">${x.receipts ? '✓ ' + x.receipts + ' page set' + (x.receipts > 1 ? 's' : '') : '<span style="color:#dc2626">missing</span>'}</td>
+    <td style="font-size:11.5px;">${esc(x.status)}
+      ${x.client === 'Meesho' && x.state === 'to_claim' ? `<div><a href="#" onclick="billPatch('${x.id}', {claimed: todayISO()});return false;">mark claimed today</a></div>` : ''}
+      ${(x.candidates || []).map(c => `<div><a href="#" onclick="billPatch('${x.id}', {received: {date: '${c.date}', amount: ${c.amount}, txn_id: '${c.txn_id}'}});return false;">credit ${inr(c.amount)} on ${dmy(c.date)} — confirm as received</a></div>`).join('')}
+      ${x.client === 'Meesho' && x.state === 'received' ? `<div><a href="#" onclick="billPatch('${x.id}', {received: {}});return false;">undo</a></div>` : ''}</td></tr>`).join('')
+    : '<tr><td colspan="8" class="empty">Nothing debited to a client yet.</td></tr>';
+}
+async function billPatch(id, patch) {
+  await fetch('/api/hamir/bills/' + id, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(patch)});
+  loadReimb();
+}
+async function addBill() {
+  const v = id => document.getElementById(id).value;
+  const r = await fetch('/api/hamir/bills', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({client: v('bl-client'), date: v('bl-date'), paid_to: v('bl-paid'), comment: v('bl-comment'), amount: v('bl-amount'), type: v('bl-type')})});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.error || 'Could not add the bill'); return; }
+  for (const f of document.getElementById('bl-files').files) {
+    const fd = new FormData(); fd.append('file', f);
+    const u = await fetch('/api/hamir/expenses/' + j.id + '/receipt', {method: 'POST', body: fd});
+    if (!u.ok) alert('Bill saved, but a file could not be uploaded');
+  }
+  ['bl-date', 'bl-paid', 'bl-comment', 'bl-amount', 'bl-files'].forEach(i => document.getElementById(i).value = '');
+  loadExpenses(v('bl-date').slice(0, 7) || (_exp && _exp.month));
+}
+async function delBill(id) {
+  if (!confirm('Delete this bill and its receipts?')) return;
+  const r = await fetch('/api/hamir/bills/' + id, {method: 'DELETE'});
+  if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || 'Could not delete'); }
+  loadExpenses(_exp.month);
+}
 async function loadExpenses(month) {
+  loadReimb();
   const r = await fetch('/api/hamir/expenses' + (month ? '?month=' + month : ''));
   if (!r.ok) { alert('Could not load expenses (' + r.status + ')'); return; }
   _exp = await r.json(); renderExpenses();
@@ -366,7 +426,7 @@ function renderExpenses() {
       <div style="font-size:11px;color:#94a3b8;">${s.count} expense${s.count === 1 ? '' : 's'}${s.count ? ' · ' + inr(s.inr) : ''}${s.count ? ` · <a href="/hamir-advisors/expenses/${c}/spec" target="_blank">preview specification</a>` : ''}</div></div>`;
   }).join('');
   document.getElementById('exp-rows').innerHTML = d.rows.length ? d.rows.map(r => `<tr>
-    <td class="nowrap">${dmy(r.date)}</td><td>${esc(r.paid_to)}<div style="font-size:11px;color:#94a3b8;">${esc(r.desc)}</div></td><td>${esc(r.heading)}</td>
+    <td class="nowrap">${dmy(r.date)}</td><td>${esc(r.paid_to)}${r.source === 'bill' ? ` <span style="font-size:10px;background:#e0e7ff;color:#3730a3;border-radius:4px;padding:0 5px;">bill added</span>${r.locked ? '' : ` <a href="#" style="color:#dc2626;font-size:11px;" onclick="delBill('${r.txn_id}');return false;">delete</a>`}` : ''}<div style="font-size:11px;color:#94a3b8;">${esc(r.desc)}${r.source === 'bill' ? (r.bank_date ? ' · in bank ' + dmy(r.bank_date) : ' · not yet seen in the bank statement') : ''}</div></td><td>${esc(r.heading)}</td>
     <td class="r">${inr(r.amount)}</td>
     <td><select ${r.locked ? 'disabled' : ''} onchange="tagExp('${r.txn_id}', {type: this.value})" ${r.client ? '' : 'disabled'}>${d.types.map(t => `<option ${t === r.type ? 'selected' : ''}>${t}</option>`).join('')}</select></td>
     <td>${r.locked ? esc(r.client) : `<label style="margin-right:8px;white-space:nowrap"><input type="radio" name="c${r.txn_id}" ${!r.client ? 'checked' : ''} onclick="tagExp('${r.txn_id}', {client: ''})"> none</label>` +

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meesho expense claim</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; color:#111; margin:0; background:#f1f5f9; }
+  .bar { background:#1e293b; padding:10px 20px; display:flex; gap:10px; align-items:center; }
+  .bar button, .bar a { background:#3b82f6; color:#fff; border:none; padding:6px 14px; border-radius:6px; font-size:13px; text-decoration:none; cursor:pointer; }
+  .bar a.alt { background:#475569; }
+  .page { background:#fff; width:210mm; margin:18px auto; padding:16mm; box-sizing:border-box; box-shadow:0 1px 6px rgba(0,0,0,.15); font-size:12.5px; line-height:1.55; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; } th { text-align:left; font-size:11px; border-bottom:1.5px solid #111; padding:6px; } td { padding:6px; border-bottom:.5px solid #ccc; vertical-align:top; }
+  .r { text-align:right; font-variant-numeric:tabular-nums; } .tot td { font-weight:700; border-top:1.5px solid #111; border-bottom:none; }
+  @media print { body { background:#fff; } .bar { display:none; } .page { margin:0; box-shadow:none; width:auto; padding:0; } }
+</style></head><body>
+<div class="bar"><button onclick="window.print()">Print / Save as PDF</button><a class="alt" href="/hamir-advisors">← Back</a></div>
+<div class="page">
+  <b style="font-size:17px">Expense reimbursement claim</b>
+  <p style="margin:8px 0 0"><b>From:</b> {{ prof.llp.advisor_name or 'Sudhir Sitapati' }}<br><b>To:</b> Meesho Limited<br><b>Date:</b> {{ today|dmy }}</p>
+  <p>Please reimburse the following out-of-pocket expenses incurred on Meesho business. The bills are attached.</p>
+  <table>
+    <thead><tr><th style="width:88px">Date</th><th>Vendor and purpose</th><th style="width:80px">Type</th><th class="r" style="width:110px">Amount (INR)</th></tr></thead>
+    <tbody>
+      {% for b in items %}<tr><td>{{ b.date|dmy }}</td><td>{{ b.paid_to }}{% if b.comment %} — {{ b.comment }}{% endif %}</td><td>{{ b.type }}</td><td class="r">{{ '{:,.2f}'.format(b.amount) }}</td></tr>
+      {% else %}<tr><td colspan="4">Nothing outstanding.</td></tr>{% endfor %}
+      <tr class="tot"><td colspan="3">Total</td><td class="r">{{ '{:,.2f}'.format(total) }}</td></tr>
+    </tbody>
+  </table>
+  <p style="margin-top:14px">Kindly credit my ICICI Bank savings account ending 1331.</p>
+  <p style="margin-top:34px">Signature:</p>
+</div>
+{% for b in items %}{% for r in receipts.get(b.id, []) %}{% for pg in r.pages %}
+<div class="page" style="page-break-before:always">
+  <b>Bill — {{ b.date|dmy }} · {{ b.paid_to }} (INR {{ '{:,.2f}'.format(b.amount) }})</b><br>
+  <img src="{{ pg }}" style="max-width:100%;max-height:240mm;margin-top:8px;border:1px solid #e2e8f0">
+</div>
+{% endfor %}{% endfor %}{% endfor %}
+</body></html>

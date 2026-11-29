@@ -627,8 +627,19 @@ def _hamir_recharge_store():
     return s
 
 
+# Bills typed in (with receipts) before the bank statement is loaded, and claims that are not on a Hamir invoice (Meesho).
+_HAMIR_BILL_KEY = "hamir_bills"
+CLAIM_CLIENTS = ("EQT", "Advent", "Meesho")        # Meesho: reimbursed to Sudhir's ICICI-1331, not invoiced by the LLP
+
+
+def _hamir_bills():
+    s = db.load(_HAMIR_BILL_KEY)
+    return s if isinstance(s, list) else []
+
+
 def _hamir_expense_rows():
-    """Expenses paid from the Hamir bank account (ICICI-1691), oldest first."""
+    """Expenses that can be debited to a client: Hamir bank expenses (ICICI-1691) plus bills typed in for EQT / Advent.
+    A bank line matching a typed bill (same amount, within 20 days) is marked covered, so it is never claimed twice."""
     from src.master_ledger import _parse_date as _pd
     out = []
     for t in db.load("master_ledger") or []:
@@ -641,6 +652,19 @@ def _hamir_expense_rows():
         out.append({"txn_id": t["txn_id"], "date": d.strftime("%Y-%m-%d"), "paid_to": t.get("paid_to") or "",
                     "desc": " ".join((t.get("raw_description") or "").split())[:80], "heading": t.get("heading") or "",
                     "remarks": t.get("remarks") or "", "amount": round(amt, 2)})
+    used = set()
+    for b in sorted(_hamir_bills(), key=lambda b: b["date"]):
+        if b.get("client") not in HAMIR_CLIENTS:
+            continue
+        bd = datetime.strptime(b["date"], "%Y-%m-%d")
+        near = [r for r in out if r["txn_id"] not in used and not r.get("source") and abs(r["amount"] - b["amount"]) <= 1.5
+                and abs((datetime.strptime(r["date"], "%Y-%m-%d") - bd).days) <= 20]
+        hit = min(near, key=lambda r: abs((datetime.strptime(r["date"], "%Y-%m-%d") - bd).days), default=None)
+        if hit:
+            used.add(hit["txn_id"])
+            hit["covered_by"] = b["id"]
+        out.append({"txn_id": b["id"], "date": b["date"], "paid_to": b["paid_to"], "desc": b.get("comment", ""), "heading": "Bill added",
+                    "remarks": "", "amount": b["amount"], "source": "bill", "bank_date": hit["date"] if hit else ""})
     out.sort(key=lambda r: (r["date"], r["txn_id"]))
     return out
 
@@ -666,7 +690,7 @@ def _inv_expense_lines(inv, cl):
     out = []
     for r in _hamir_expense_rows():
         tg = rc["tags"].get(r["txn_id"])
-        if not tg or tg.get("client") != inv["client"] or r["txn_id"] in taken or r["date"][:7] > inv["period"]:
+        if not tg or tg.get("client") != inv["client"] or r["txn_id"] in taken or r["date"][:7] > inv["period"] or r.get("covered_by"):
             continue
         rate, rdate = _hamir_month_fx(rc, r["date"][:7], cl) if cur == "USD" else (1.0, "")
         out.append({"txn_id": r["txn_id"], "date": r["date"], "type": tg.get("type") or _HAMIR_EXP_DEFAULT_TYPE.get(r["heading"], "Other"),
@@ -985,7 +1009,7 @@ def _receipts_for(expenses):
 def api_hamir_receipt_upload(txn_id):
     if session.get("user") != HAMIR_OWNER:
         return jsonify({"error": "forbidden"}), 403
-    if not any(r["txn_id"] == txn_id for r in _hamir_expense_rows()):
+    if not (any(r["txn_id"] == txn_id for r in _hamir_expense_rows()) or any(b["id"] == txn_id for b in _hamir_bills())):
         return jsonify({"error": "expense not found"}), 404
     f = request.files.get("file")
     if not f:
@@ -1033,6 +1057,8 @@ def hamir_receipt_image(txn_id, rid, page):
 
 def _hamir_expense_status(row, tag, store):
     """Where a ticked expense ends up: a frozen invoice, a live draft, or the next invoice that is not created yet."""
+    if row.get("covered_by"):
+        return "Covered by the bill you added (counted once)"
     if not tag:
         return ""
     for o in store:
@@ -1064,7 +1090,7 @@ def api_hamir_expenses_get():
         rows.append({**r, "client": (tg or {}).get("client", ""), "type": (tg or {}).get("type") or _HAMIR_EXP_DEFAULT_TYPE.get(r["heading"], "Other"),
                      "note": (tg or {}).get("note", ""), "status": _hamir_expense_status(r, tg, store),
                      "receipts": [{"id": x["id"], "name": x["name"], "pages": len(x["pages"])} for x in rcpt.get(r["txn_id"], [])],
-                     "locked": _hamir_expense_status(r, tg, store).startswith("On invoice")})
+                     "locked": _hamir_expense_status(r, tg, store).startswith("On invoice") or bool(r.get("covered_by"))})
     cl = prof["clients"]["EQT"]
     rate, rdate = _hamir_month_fx(rc, month, cl)
     summary = {}
@@ -1113,6 +1139,140 @@ def api_hamir_expenses_post():
                            "note": str(body["note"])[:200] if "note" in body else cur.get("note", "")}
     db.save(_HAMIR_RECHARGE_KEY, rc)
     return jsonify({"ok": True})
+
+
+@app.route("/api/hamir/bills", methods=["POST"])
+@login_required
+def api_hamir_bill_add():
+    """Add a bill by hand (EQT / Advent: goes on that client's next invoice; Meesho: tracked as a reimbursement claim)."""
+    if session.get("user") != HAMIR_OWNER:
+        return jsonify({"error": "forbidden"}), 403
+    body = request.get_json(force=True) or {}
+    client = str(body.get("client") or "")
+    try:
+        date = datetime.strptime(str(body.get("date")), "%Y-%m-%d").strftime("%Y-%m-%d")
+        amount = round(float(body.get("amount")), 2)
+    except (TypeError, ValueError):
+        return jsonify({"error": "date and amount are required"}), 400
+    paid_to = str(body.get("paid_to") or "").strip()[:80]
+    if client not in CLAIM_CLIENTS or amount <= 0 or not paid_to:
+        return jsonify({"error": "client, vendor and a positive amount are required"}), 400
+    typ = body.get("type") if body.get("type") in _HAMIR_EXP_TYPES else "Other"
+    bill = {"id": "bill_" + datetime.now().strftime("%Y%m%d%H%M%S%f")[:18], "client": client, "date": date, "amount": amount,
+            "paid_to": paid_to, "comment": str(body.get("comment") or "")[:200], "type": typ,
+            "paid_from": "ICICI-1331" if client == "Meesho" else "Hamir", "ledger_txn_id": str(body.get("ledger_txn_id") or "")[:40],
+            "claimed": "", "received": {"date": "", "amount": None, "txn_id": ""}, "created_at": datetime.now().isoformat()}
+    bills = _hamir_bills()
+    if any(b["client"] == client and b["date"] == date and abs(b["amount"] - amount) < 0.01 and b["paid_to"].lower() == paid_to.lower() for b in bills):
+        return jsonify({"error": "that bill is already recorded"}), 400
+    bills.append(bill)
+    db.save(_HAMIR_BILL_KEY, bills)
+    if client in HAMIR_CLIENTS:
+        rc = _hamir_recharge_store()
+        rc["tags"][bill["id"]] = {"client": client, "type": typ, "note": (paid_to + (" - " + bill["comment"] if bill["comment"] else ""))[:120]}
+        db.save(_HAMIR_RECHARGE_KEY, rc)
+    return jsonify({"ok": True, "id": bill["id"]})
+
+
+@app.route("/api/hamir/bills/<bill_id>", methods=["POST", "DELETE"])
+@login_required
+def api_hamir_bill_update(bill_id):
+    if session.get("user") != HAMIR_OWNER:
+        return jsonify({"error": "forbidden"}), 403
+    bills = _hamir_bills()
+    bill = next((b for b in bills if b["id"] == bill_id), None)
+    if not bill:
+        return jsonify({"error": "not found"}), 404
+    if request.method == "DELETE":
+        if any(e["txn_id"] == bill_id for o in _hamir_invoice_store() if o.get("status") != "draft" for e in o.get("expenses", [])):
+            return jsonify({"error": "already on an issued invoice"}), 400
+        db.save(_HAMIR_BILL_KEY, [b for b in bills if b["id"] != bill_id])
+        rc = _hamir_recharge_store(); rc["tags"].pop(bill_id, None); db.save(_HAMIR_RECHARGE_KEY, rc)
+        st = _hamir_receipt_store(); st.pop(bill_id, None); db.save(_HAMIR_RECEIPT_KEY, st)
+        return jsonify({"ok": True})
+    body = request.get_json(force=True) or {}
+    if "claimed" in body:
+        bill["claimed"] = str(body["claimed"] or "")[:10]
+    if "received" in body:
+        r = body["received"] or {}
+        bill["received"] = {"date": str(r.get("date") or "")[:10], "amount": (None if r.get("amount") in (None, "") else round(float(r["amount"]), 2)),
+                            "txn_id": str(r.get("txn_id") or "")[:40]}
+    db.save(_HAMIR_BILL_KEY, bills)
+    return jsonify({"ok": True})
+
+
+def _claim_candidates(bill, ledger, taken):
+    """Credits in ICICI-1331 that look like the reimbursement of a Meesho claim (same amount, on or after the bill date)."""
+    from src.master_ledger import _parse_date as _pd
+    out = []
+    for t in ledger:
+        cr = float(t.get("credit") or 0)
+        d = _pd(t.get("date", ""))
+        if t.get("account") != "ICICI-1331" or not d or t["txn_id"] in taken or d.strftime("%Y-%m-%d") < bill["date"]:
+            continue
+        named = "meesho" in ((t.get("paid_to") or "") + (t.get("raw_description") or "")).lower() or "fashnear" in (t.get("raw_description") or "").lower()
+        if abs(cr - bill["amount"]) <= 1.5 or (named and cr >= bill["amount"] - 1.5):
+            out.append({"txn_id": t["txn_id"], "date": d.strftime("%Y-%m-%d"), "amount": cr, "paid_to": (t.get("paid_to") or t.get("raw_description") or "")[:50]})
+    return out[:3]
+
+
+@app.route("/api/hamir/reimbursements")
+@login_required
+def api_hamir_reimbursements():
+    """Every amount recharged to a client, and whether the money has come back."""
+    if session.get("user") != HAMIR_OWNER:
+        return jsonify({"error": "forbidden"}), 403
+    rc = _hamir_recharge_store()
+    rcpt = _hamir_receipt_store()
+    store = _hamir_invoice_store()
+    items = []
+    for r in _hamir_expense_rows():
+        tg = rc["tags"].get(r["txn_id"])
+        if not tg or r.get("covered_by"):
+            continue
+        inv = next((o for o in store if o.get("status") != "draft" and any(e["txn_id"] == r["txn_id"] for e in o.get("expenses", []))), None)
+        if inv and inv["paid"]["done"]:
+            state, status = "received", f"Received {inv['paid'].get('date') or ''} (invoice {inv['number']})"
+        elif inv:
+            state, status = "awaiting", f"Invoiced on {inv['number']}, money not yet received"
+        else:
+            state, status = "to_claim", _hamir_expense_status(r, tg, store)
+        items.append({"id": r["txn_id"], "client": tg["client"], "date": r["date"], "what": tg.get("note") or r["paid_to"], "amount": r["amount"],
+                      "paid_from": "Hamir", "receipts": len(rcpt.get(r["txn_id"], [])), "state": state, "status": status,
+                      "bank_date": r.get("bank_date", "") if r.get("source") == "bill" else r["date"], "bill": r.get("source") == "bill", "candidates": []})
+    bills = _hamir_bills()
+    ledger = db.load("master_ledger") or []
+    taken = {b["received"].get("txn_id") for b in bills if b["received"].get("txn_id")}
+    for b in bills:
+        if b["client"] != "Meesho":
+            continue
+        got = b["received"].get("date")
+        state = "received" if got else ("awaiting" if b.get("claimed") else "to_claim")
+        status = (f"Received {got} in ICICI-1331" if got else f"Claimed {b['claimed']}, money not yet received" if b.get("claimed") else "Not yet claimed from Meesho")
+        led = next((t for t in ledger if t.get("txn_id") == b.get("ledger_txn_id")), None)
+        items.append({"id": b["id"], "client": "Meesho", "date": b["date"], "what": b["paid_to"] + (" - " + b["comment"] if b["comment"] else ""),
+                      "amount": b["amount"], "paid_from": "ICICI-1331", "receipts": len(rcpt.get(b["id"], [])), "state": state, "status": status,
+                      "bank_date": led.get("date", "") if led else "", "bill": True, "claimed": b.get("claimed", ""),
+                      "candidates": [] if got else _claim_candidates(b, ledger, taken)})
+    items.sort(key=lambda x: (x["state"] == "received", x["client"], x["date"]))
+    totals = {}
+    for x in items:
+        t = totals.setdefault(x["client"], {"outstanding": 0.0, "received": 0.0, "missing_receipts": 0})
+        t["received" if x["state"] == "received" else "outstanding"] = round(t["received" if x["state"] == "received" else "outstanding"] + x["amount"], 2)
+        t["missing_receipts"] += 0 if x["receipts"] else 1
+    return jsonify({"items": items, "totals": totals})
+
+
+@app.route("/hamir-advisors/claim/meesho")
+@login_required
+def hamir_meesho_claim():
+    """Printable reimbursement claim to Meesho (outstanding items) with the bills behind it."""
+    if session.get("user") != HAMIR_OWNER:
+        return redirect(url_for("home"))
+    bills = sorted((b for b in _hamir_bills() if b["client"] == "Meesho" and not b["received"].get("date")), key=lambda b: b["date"])
+    items = [{**b, "txn_id": b["id"]} for b in bills]
+    return render_template("meesho_claim.html", items=items, total=round(sum(b["amount"] for b in items), 2), receipts=_receipts_for(items),
+                           today=datetime.now().strftime("%Y-%m-%d"), prof=_hamir_profile())
 
 
 @app.route("/hamir-advisors/expenses/<client>/spec")
