@@ -643,14 +643,14 @@ def _hamir_expense_rows():
     from src.master_ledger import _parse_date as _pd
     out = []
     for t in db.load("master_ledger") or []:
-        if t.get("account") != "ICICI-1691" or (t.get("type") or "").lower() != "expense":
+        if t.get("account") != "ICICI-1691" or ((t.get("type") or "").lower() != "expense" and not t.get("reimbursable_from")):
             continue
         amt = float(t.get("debit") or 0)
         d = _pd(t.get("date", ""))
         if amt <= 0 or not d:
             continue
         out.append({"txn_id": t["txn_id"], "date": d.strftime("%Y-%m-%d"), "paid_to": t.get("paid_to") or "",
-                    "desc": " ".join((t.get("raw_description") or "").split())[:80], "heading": t.get("heading") or "",
+                    "desc": " ".join((t.get("raw_description") or "").split())[:80], "heading": t.get("orig_heading") or t.get("heading") or "",
                     "remarks": t.get("remarks") or "", "amount": round(amt, 2)})
     used = set()
     for b in sorted(_hamir_bills(), key=lambda b: b["date"]):
@@ -667,6 +667,89 @@ def _hamir_expense_rows():
                     "remarks": "", "amount": b["amount"], "source": "bill", "bank_date": hit["date"] if hit else ""})
     out.sort(key=lambda r: (r["date"], r["txn_id"]))
     return out
+
+
+# ── Reimbursable expenses are not expenses, and the money coming back is not income ─────────────
+# An amount claimed from EQT / Advent (Hamir) or Meesho (Sudhir) is parked in the ledger as type "transfer", heading
+# "Client Reimbursable" (a receivable). When the client pays, the expense part of the receipt goes to the same heading, so it
+# nets out and the P&L only shows fees. The original type and heading are kept and restored if the claim is dropped.
+REIMB_HEADING = "Client Reimbursable"
+
+
+def _sync_reimbursable_flags(ledger=None):
+    """Make the ledger agree with what is currently claimed. Returns the number of entries changed."""
+    own = ledger is None
+    ledger = db.load("master_ledger") or [] if own else ledger
+    rows = _hamir_expense_rows()
+    rc = _hamir_recharge_store()
+    claimed = {}
+    for r in rows:
+        if r.get("source") == "bill":
+            continue
+        tg = rc["tags"].get(r["txn_id"])
+        if tg and tg.get("client") in HAMIR_CLIENTS:
+            claimed[r["txn_id"]] = tg["client"]
+        elif r.get("covered_by"):
+            b = next((b for b in _hamir_bills() if b["id"] == r["covered_by"]), None)
+            if b and b["client"] in HAMIR_CLIENTS:
+                claimed[r["txn_id"]] = b["client"]
+    for b in _hamir_bills():
+        if b["client"] == "Meesho" and b.get("ledger_txn_id"):
+            claimed[b["ledger_txn_id"]] = "Meesho"
+    changed = 0
+    for t in ledger:
+        tid = t.get("txn_id")
+        want = claimed.get(tid)
+        have = t.get("reimbursable_from")
+        if want and not have:
+            t["orig_type"], t["orig_heading"] = t.get("type"), t.get("heading")
+            t["type"], t["heading"], t["reimbursable_from"] = "transfer", REIMB_HEADING, want
+            note = f"Reimbursable from {want} - not an expense"
+            t["remarks"] = " | ".join(x for x in [t.get("remarks") or "", note] if x)
+            changed += 1
+        elif want and have != want:
+            t["reimbursable_from"] = want; changed += 1
+        elif have and not want:
+            t["type"], t["heading"] = t.pop("orig_type", "expense"), t.pop("orig_heading", t.get("heading"))
+            t.pop("reimbursable_from", None)
+            t["remarks"] = " | ".join(x for x in (t.get("remarks") or "").split(" | ") if not x.startswith("Reimbursable from"))
+            changed += 1
+    if changed and own:
+        db.save("master_ledger", ledger)
+    return changed
+
+
+def _split_receipt_as_reimbursement(inv, active=True):
+    """When an invoice is marked paid against a bank credit, move the expense share of that credit to Client Reimbursable
+    (a second ledger line), leaving only the fee share as income. Undone if the payment is unticked."""
+    txn_id = (inv.get("paid") or {}).get("txn_id") or ""
+    if not txn_id:
+        return
+    ledger = db.load("master_ledger") or []
+    t = next((x for x in ledger if x.get("txn_id") == txn_id), None)
+    if not t:
+        return
+    sid = txn_id + "_reimb"
+    existing = next((x for x in ledger if x.get("txn_id") == sid), None)
+    if existing:                                   # undo first, then redo if still wanted
+        t["credit"] = round(float(t.get("credit") or 0) + float(existing.get("credit") or 0), 2)
+        ledger = [x for x in ledger if x.get("txn_id") != sid]
+        t = next(x for x in ledger if x.get("txn_id") == txn_id)
+    snap = _inv_enrich(inv, _hamir_profile())
+    exp_inr, fees_inr = float(snap.get("exp_inr") or 0), float(snap.get("fees_inr") or 0)
+    credit = float(t.get("credit") or 0)
+    if active and exp_inr > 0 and credit > 0:
+        gst_on_exp = exp_inr * float(inv.get("gst_pct") or 0) / 100.0
+        share = (exp_inr + gst_on_exp) / (fees_inr + exp_inr + (fees_inr + exp_inr) * float(inv.get("gst_pct") or 0) / 100.0 or 1)
+        part = round(credit * share, 2) if snap.get("currency") == "USD" else round(min(credit, exp_inr + gst_on_exp), 2)
+        if 0 < part < credit:
+            t["credit"] = round(credit - part, 2)
+            ledger.append({**{k: v for k, v in t.items() if k in ("date", "account", "bank", "fy_year", "fy_month_no", "fy_month_name", "account_type")},
+                           "txn_id": sid, "type": "transfer", "heading": REIMB_HEADING, "paid_to": f"{inv['client']} (invoice {inv['number']}: expenses)",
+                           "debit": 0, "credit": part, "source": "invoice_split", "confidence": "rule", "uncertain": False,
+                           "remarks": "Expense share of the receipt - a reimbursement, not income", "raw_description": "reimbursement part of " + (t.get("raw_description") or "")[:60],
+                           "reimbursable_from": inv["client"], "orig_type": "income", "orig_heading": t.get("heading")})
+    db.save("master_ledger", ledger)
 
 
 def _hamir_month_fx(rc, month, cl):
@@ -957,6 +1040,9 @@ def api_hamir_invoice_update(inv_id):
         if done and inv["status"] == "draft":
             snap = _inv_enrich(inv, prof); inv["lines"] = snap["lines"]; inv["expenses"] = snap["expenses"]; inv["status"] = "issued"
         _inv_sync_entry_paid(inv, done)
+        db.save(_HAMIR_INV_KEY, store)
+        _split_receipt_as_reimbursement(inv, active=done)
+        return jsonify({"ok": True})
     db.save(_HAMIR_INV_KEY, store)
     return jsonify({"ok": True})
 
@@ -1138,6 +1224,7 @@ def api_hamir_expenses_post():
         rc["tags"][tid] = {"client": client, "type": typ if typ in _HAMIR_EXP_TYPES else "Other",
                            "note": str(body["note"])[:200] if "note" in body else cur.get("note", "")}
     db.save(_HAMIR_RECHARGE_KEY, rc)
+    _sync_reimbursable_flags()
     return jsonify({"ok": True})
 
 
@@ -1171,6 +1258,7 @@ def api_hamir_bill_add():
         rc = _hamir_recharge_store()
         rc["tags"][bill["id"]] = {"client": client, "type": typ, "note": (paid_to + (" - " + bill["comment"] if bill["comment"] else ""))[:120]}
         db.save(_HAMIR_RECHARGE_KEY, rc)
+    _sync_reimbursable_flags()
     return jsonify({"ok": True, "id": bill["id"]})
 
 
@@ -1189,6 +1277,7 @@ def api_hamir_bill_update(bill_id):
         db.save(_HAMIR_BILL_KEY, [b for b in bills if b["id"] != bill_id])
         rc = _hamir_recharge_store(); rc["tags"].pop(bill_id, None); db.save(_HAMIR_RECHARGE_KEY, rc)
         st = _hamir_receipt_store(); st.pop(bill_id, None); db.save(_HAMIR_RECEIPT_KEY, st)
+        _sync_reimbursable_flags()
         return jsonify({"ok": True})
     body = request.get_json(force=True) or {}
     if "claimed" in body:
