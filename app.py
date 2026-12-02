@@ -788,7 +788,7 @@ def _inv_enrich(inv, prof, taken_for_draft=None):
     if inv.get("status") == "draft":
         others = set()
         for o in _hamir_invoice_store():
-            if o["id"] != inv["id"]:
+            if o["id"] != inv["id"] and o.get("status") != "draft":      # other drafts re-read the log live, so their stored lines can be stale
                 others.update(l["entry_id"] for l in o.get("lines", []))
         inv["lines"] = _inv_lines_for(inv["client"], inv["period"], others)
     cl = prof["clients"].get(inv["client"], {})
